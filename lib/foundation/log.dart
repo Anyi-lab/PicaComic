@@ -116,6 +116,10 @@ class LogManager {
     flush();
     logFile = file;
     previousLogFile = null;
+    // 复位隔离区同步写标记：这个方法是主 isolate 的日志轮转入口，
+    // 万一 _syncWrite 被误置（比如 isolate 复用了静态状态），
+    // 主 isolate 会变成「每条日志都同步写盘」，性能明显变差。
+    _syncWrite = false;
     if (file == null) return;
     final previous = File("${file.path}.previous");
     try {

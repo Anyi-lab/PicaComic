@@ -570,7 +570,12 @@ class LocalFavoritesManager {
   final Map<String, FavoriteType> _pendingTypes = {};
   Timer? _debounceTimer;
 
-  Future<void> init() async {
+  /// 加载收藏库。
+  ///
+  /// [merge] 透传给 [readData]：为 true 时不清空本机收藏，只补入备份里
+  /// 本机没有的条目。**同步合并后重载必须传 true**，否则 readData 默认走
+  /// 旧的「先 clearAll 再重建」逻辑，会把刚合并进来的本机独有收藏清掉。
+  Future<void> init({bool merge = false}) async {
     final snapshot = await DatabaseGateway.instance
         .isolateOp<Map<String, dynamic>>(_dbPath, (db) {
       _checkAndCreate(db);
@@ -586,7 +591,7 @@ class LocalFavoritesManager {
         (snapshot['folderSync'] as List)
             .map((e) => Map<String, dynamic>.from(e as Map)));
     _modifiedAfterLastCache = true;
-    await readData();
+    await readData(merge: merge);
   }
 
   void _runBackground(Future<void> operation, {bool upload = false}) {
@@ -650,12 +655,31 @@ class LocalFavoritesManager {
   /// 注意：本管理器不长期持有数据库连接（每次操作都经
   /// [DatabaseGateway.isolateOp] 打开-用完-关闭），所以这里不需要 dispose，
   /// 只需要把 `_lastWrite` 等干净。
+  ///
+  /// **必须有重入保护**：`_lastWrite` 的 future 内部可能 `await saveData()`
+  /// → `Webdav.uploadData()` → 上传前预合并 → 再次调到这里。没有这个守卫
+  /// 就会 `await` 自己那个还没结束的 future，形成死锁（同步永久挂起，
+  /// `Webdav._isOperating` 也永远为 true）。
+  bool _flushing = false;
+
   Future<void> flushForMerge() async {
+    if (_flushing) {
+      // 已在刷写流程中（说明是上传预合并绕回来的），直接放行：
+      // 此刻挂起的写入本来就属于当前这轮，再等就是等自己。
+      return;
+    }
+    _flushing = true;
     try {
+      // 防抖定时器里可能还压着一批写（onReadEnd 的 800ms 延迟提交），
+      // 合并期间它若触发就会与合并的 SQL 抢锁，先取消掉。
+      _debounceTimer?.cancel();
+      _debounceTimer = null;
       await _lastWrite;
     } catch (e, s) {
       LogManager.addLog(
           LogLevel.error, "LocalFavoritesManager", "flushForMerge: $e\n$s");
+    } finally {
+      _flushing = false;
     }
   }
 
@@ -663,8 +687,11 @@ class LocalFavoritesManager {
   ///
   /// 合并过程改的是数据库文件，内存里的 `_comics` 等快照已经过期；
   /// 不重载就会出现「数据已经合并进来了，UI 上却看不到」。
+  ///
+  /// 必须传 `merge: true`：否则若本机存在旧版 `localFavorite` json，
+  /// [readData] 会走 `clearAll()` 把刚合并好的库整盘清掉。
   Future<void> reloadAfterMerge() async {
-    await init();
+    await init(merge: true);
     updateUI();
   }
 
@@ -1066,11 +1093,15 @@ class LocalFavoritesManager {
         """, values);
         // 重新收藏时撤销墓碑：否则下次合并会按「已删除」把它再删一次，
         // 表现为「加回来过一会儿又没了」。
+        // 必须按 _compatibleKeys 逐条撤销 —— 删除时是按每个兼容 type 各写
+        // 一条墓碑的，只撤销 type.key 会留下兄弟墓碑，照样把条目删掉。
         try {
-          db.execute("""
-            delete from deleted_items
-            where folder == ? and target == ? and type == ?;
-          """, [folder, comic.target, comic.type.key]);
+          for (final k in comic.type._compatibleKeys) {
+            db.execute("""
+              delete from deleted_items
+              where folder == ? and target == ? and type == ?;
+            """, [folder, comic.target, k]);
+          }
         } catch (_) {
           // 旧库可能还没建这张表，忽略即可。
         }

@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/log.dart';
+import 'package:pica_comic/network/download.dart';
 import 'package:pica_comic/utils/extensions.dart';
 import 'package:pica_comic/utils/io_tools.dart';
 import 'package:pica_comic/utils/translations.dart';
@@ -150,7 +151,17 @@ class Webdav {
       // 上传成功后 settings[46] 就是服务器最新版本号，因此只有「别的设备推了
       // 新版本」才会真正触发一次预合并。
       var mergeOk = true;
-      if (mergeBeforeUpload) {
+      // 有下载任务在跑时跳过预合并。
+      //
+      // importData 内部会 `DownloadManager().dispose()` 再 `init()`，
+      // 正在下载的章节会被直接打断。上传本身是幂等的，少一次预合并
+      // 只是这次不合并别设备的新数据，代价远小于打断用户的下载。
+      if (mergeBeforeUpload && DownloadManager().isDownloading) {
+        mergeOk = false;
+        LogManager.addLog(LogLevel.info, "Sync",
+            "Download in progress, skip pre-upload merge.");
+      }
+      if (mergeBeforeUpload && mergeOk) {
         try {
           var existing = await client.readDir(configs[3]);
           int? maxVersion;
@@ -352,6 +363,14 @@ class Webdav {
   /// B 机一启动就把 A 机的改动冲掉了。
   static Future<bool> downloadData([String? config, bool force = false,
       bool pullSettings = false]) async {
+    // 与 uploadData 对称的重入保护。
+    //
+    // 不加这个守卫的话，第二次调用会直接把 _isOperating 置 true，而先返回的
+    // 那次在 finally 里把它置 false —— 锁被提前释放，两次同步的 importData
+    // 就可能交错执行（一边解压一边改库），后果不可预测。
+    if (_isOperating) {
+      return true;
+    }
     _isOperating = true;
     // 传了 config 一定意味着是手动（设置页的测试/下载按钮带的配置字符串），
     // 此时无条件强制覆盖；否则由调用方通过 force 显式声明。
@@ -408,7 +427,7 @@ class Webdav {
         // Force import: a manual download must never be silently skipped by the
         // internal settings[46] version comparison.
         //
-        // mergeSettings 由 pullSettings 决定：
+        // pullSettings 决定这次下载要不要把服务器上的设置也拉过来覆盖本机：
         //   手动下载 → true，把服务器设置一并拉过来（"以服务器为准"）
         //   自动同步 → false，只合并收藏/历史，本机设置原样保留
         var res = await importData("$cachePath/picadata", true, pullSettings);
@@ -416,6 +435,15 @@ class Webdav {
           lastError = lastImportError ?? "导入备份数据失败";
           return false;
         }
+        // 合并成功后必须把本机版本号推进到这次导入的版本。
+        //
+        // 为什么不能省：settings[46] 已被列入「本机身份设置」，导入时恒定保留
+        // 本机值，因此它**不会**被备份里的版本号覆盖。若不在这里手动推进，
+        // 上面的 `maxVersion == settings[46]` 永远不成立 —— 表现为每次启动、
+        // 每 2 小时自动同步都重新下载并导入一遍（还会 dispose DownloadManager
+        // 和 CookieJar，打断正在进行的下载）。
+        appdata.settings[46] = maxVersion.toString();
+        appdata.updateSettings(false);
         // 若本次下载把备份里"本机没有"的收藏合并了进来，说明本机现在是
         // 超集。此时必须把合并结果回传服务器，否则其它设备下次同步时，
         // 会因为服务器上仍是旧备份而再次"看不到"这些收藏。

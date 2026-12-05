@@ -760,6 +760,7 @@ Future<bool> importData([String? filePath, bool force = false,
           localPath: '$path/cookies.db',
           backupPath: cookies.path,
         );
+        if (merged > 0) mergedCount += merged;
         LogManager.addLog(
             LogLevel.info, "importData", "cookies merged, changed=$merged");
       }
@@ -782,7 +783,7 @@ Future<bool> importData([String? filePath, bool force = false,
         var currentLocalAddComic = Directory('$path/local_add_comic');
         if (localAddComicData.existsSync()) {
           // 合并：本地添加的漫画按文件补齐，不再整目录清空
-          SyncMerge.mergeDirectory(
+          mergedCount += SyncMerge.mergeDirectory(
             localDir: currentLocalAddComic.path,
             backupDir: localAddComicData.path,
           );
@@ -795,7 +796,7 @@ Future<bool> importData([String? filePath, bool force = false,
           final currentDirectory = Directory('$path/$directoryName');
           if (backupDirectory.existsSync()) {
             // 合并：评论按文件补齐，不再整目录清空
-            SyncMerge.mergeDirectory(
+            mergedCount += SyncMerge.mergeDirectory(
               localDir: currentDirectory.path,
               backupDir: backupDirectory.path,
             );
@@ -840,6 +841,10 @@ Future<bool> importData([String? filePath, bool force = false,
       Directory("$path/dataTemp").deleteSync(recursive: true);
     } catch (_) {}
     // 读取隔离区写下的合并变更数（compute 不共享静态变量）
+    // 先归零：compute 里若走了「版本门控提前 return」的分支，是不会写
+    // 这个文件的；不归零就会沿用上一次导入留下的计数，误判「有新数据
+    // 需要回传服务器」。
+    _lastMergeChanges = 0;
     try {
       var f = File('$path/.last_merge_changes');
       if (f.existsSync()) {
@@ -864,6 +869,13 @@ Future<bool> importData([String? filePath, bool force = false,
           "Appdata",
           "The data file version is $fileVersion, while the app data version is "
               "$appVersion\nStop importing data");
+      // 门控生效就真的停在这里。
+      //
+      // 旧代码只打了这行日志就继续往下走，于是「导入一份比本机更旧的备份」
+      // 会跳过数据合并、却照样把 settings / firstUse 覆盖一遍 ——
+      // 用户看到的是「提示了停止导入，设置却还是被改了」。
+      _lastImportError = null;
+      return true;
     }
     // 调用方显式不允许合并设置时（上传前的预合并），直接跳过设置导入 ——
     // 本机设置是用户刚改好的，不能被服务器上的旧值盖回去。

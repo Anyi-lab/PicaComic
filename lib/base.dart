@@ -935,9 +935,14 @@ class Appdata {
           settings[i] = newSettings[i];
         }
       }
-      var newFirstUse = List<String>.from(json["firstUse"]);
-      for (var i = 0; i < firstUse.length && i < newFirstUse.length; i++) {
-        firstUse[i] = newFirstUse[i];
+      // firstUse 记录的是「本机引导是否已完成」，同样属于本机身份。
+      // skipSettings 时必须一并跳过：否则上传前的预合并会把备份里的
+      // 「已完成引导」标记写到本机，桌面端重启后会跳过引导流程。
+      if (!skipSettings && json["firstUse"] != null) {
+        var newFirstUse = List<String>.from(json["firstUse"]);
+        for (var i = 0; i < firstUse.length && i < newFirstUse.length; i++) {
+          firstUse[i] = newFirstUse[i];
+        }
       }
       if (json["history"] != null) {
         history.readDataFromJson(json["history"]);

@@ -70,6 +70,9 @@ class SyncMerge {
     try {
       localDb = sqlite3.open(localPath);
       backupDb = sqlite3.open(backupPath);
+      // 主 isolate 可能正好有一次写入（防抖提交）在跑，给 5 秒宽限，
+      // 避免直接抛 SQLITE_BUSY 让整轮合并失败。
+      localDb.execute('PRAGMA busy_timeout = 5000;');
 
       final backupTables = _tables(backupDb);
       final localTables = _tables(localDb);
@@ -118,6 +121,14 @@ class SyncMerge {
     } catch (e, s) {
       LogManager.addLog(
           LogLevel.error, "SyncMerge", "mergeFavoriteDb failed: $e\n$s");
+      // 必须往上抛，不能吞掉。
+      //
+      // 调用方（importData）会据此返回 false，上传侧（Webdav._uploadInternal）
+      // 才会把 mergeOk 置为 false 并**保留服务器上的旧备份**。
+      // 若在这里静默返回部分计数，上传侧会误判「合并成功」，
+      // 进而删掉唯一的回滚点、再拿一份可能不完整的本机数据覆盖服务器 ——
+      // 那是真正的数据丢失。
+      rethrow;
     } finally {
       backupDb?.dispose();
       localDb?.dispose();
@@ -515,6 +526,8 @@ class SyncMerge {
     try {
       localDb = sqlite3.open(localPath);
       backupDb = sqlite3.open(backupPath);
+      // 同 mergeFavoriteDb：给可能的并发写留出等待窗口。
+      localDb.execute('PRAGMA busy_timeout = 5000;');
       localDb.execute('''
         CREATE TABLE IF NOT EXISTS cookies (
           name TEXT NOT NULL,
@@ -569,6 +582,8 @@ class SyncMerge {
     } catch (e, s) {
       LogManager.addLog(
           LogLevel.error, "SyncMerge", "mergeCookiesDb failed: $e\n$s");
+      // 同 mergeFavoriteDb：失败必须让上层知道，不能静默当作成功。
+      rethrow;
     } finally {
       backupDb?.dispose();
       localDb?.dispose();
