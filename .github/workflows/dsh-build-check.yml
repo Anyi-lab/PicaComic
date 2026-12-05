@@ -83,6 +83,35 @@ jobs:
             exit 1
           fi
 
+  # 合并逻辑的行为测试。
+  #
+  # 编译通过只能证明语法没错，证明不了「A 机删掉的条目会不会被 B 机的备份
+  # 搬回来」。这里用两个真实 sqlite 文件模拟「本机 / 服务器备份」，把
+  # 并集、时间取舍、墓碑、跨格式时间戳这些语义钉死。
+  sync-merge-test:
+    name: sync merge unit test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+
+      # 测试跑在 dart VM 上，没有 sqlite3_flutter_libs，需要系统 libsqlite3
+      - name: Install libsqlite3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libsqlite3-dev
+          ls -l /usr/lib/x86_64-linux-gnu/libsqlite3.so* || true
+
+      - name: flutter pub get
+        run: flutter pub get
+
+      - name: flutter test (sync merge)
+        run: flutter test test/sync_merge_test.dart --reporter expanded
+
   android:
     name: android apk (${{ matrix.mode }})
     runs-on: ubuntu-latest

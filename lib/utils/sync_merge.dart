@@ -364,10 +364,24 @@ class SyncMerge {
     ''');
   }
 
-  /// a 是否比 b 新。时间格式为 "yyyy-MM-dd HH:mm:ss"，可直接字符串比较。
+  /// a 是否比 b 新。
+  ///
+  /// **不能直接字符串比较**：墓碑有两种历史格式并存 —— 旧版本写的是
+  /// `yyyy-MM-dd HH:mm:ss`，新版本写的是 epoch 毫秒。按字典序比时
+  /// `"2026-12-05 10:00:00" > "1764xxxxxxxxx"` 恒成立（'2' > '1'），
+  /// 于是一台设备上更新的 epoch 墓碑会被另一台设备的旧格式墓碑覆盖成更早的时间，
+  /// 后续合并就判不出"用户是真心要删"，删掉的条目会被复活。
+  ///
+  /// 所以两边都先归一化成 epoch 毫秒再比；解析不出来时退回字符串比较
+  /// （同格式下与原来等价）。
   static bool _isNewer(String? a, String? b) {
     if (a == null || a.isEmpty) return false;
     if (b == null || b.isEmpty) return true;
+    final ea = _toEpochMs(a);
+    final eb = _toEpochMs(b);
+    if (ea != null && eb != null) {
+      return ea > eb;
+    }
     return a.compareTo(b) > 0;
   }
 

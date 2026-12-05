@@ -700,13 +700,21 @@ Future<bool> importData([String? filePath, bool force = false,
       }
       var backupFavoriteDb = File('$path/dataTemp/local_favorite.db');
       if (backupFavoriteDb.existsSync()) {
-        mergedCount = SyncMerge.mergeFavoriteDb(
+        // 返回值：>0 实际新增/更新条数；0 无变化；-1 本机没有收藏库、
+        // 已整体采用备份（此时服务器上的数据已经是超集，不需要回推）。
+        final favoritesMerged = SyncMerge.mergeFavoriteDb(
           localPath: '$path/local_favorite.db',
           backupPath: backupFavoriteDb.path,
         );
-        if (mergedCount != 0) {
+        if (favoritesMerged == -1) {
           LogManager.addLog(LogLevel.info, "importData",
-              "favorites merged, changed=$mergedCount");
+              "no local favorites db, adopted backup as-is");
+        } else if (favoritesMerged > 0) {
+          // 注意不能把 -1 累加进 mergedCount：mergedCount 用于判断
+          // 「本机是否是超集、要不要回推服务器」，负数会把判断带偏。
+          mergedCount += favoritesMerged;
+          LogManager.addLog(LogLevel.info, "importData",
+              "favorites merged, changed=$favoritesMerged");
         }
       }
       var history = File('$path/dataTemp/history.db');
