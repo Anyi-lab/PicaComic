@@ -30,6 +30,16 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
+          # 固定版本，不要用 channel: stable。
+          #
+          # 2026-12-05 实测：stable 已升到 Flutter 3.50.2，它要求 Gradle ≥ 9.3.1，
+          # 而本仓库的 gradle-wrapper 是 8.14.3 / AGP 8.12.0，直接报
+          # "Your project's Gradle version (8.14.3) is lower than Flutter's
+          #  minimum supported version of 9.3.1"。
+          #
+          # 3.47.9 是本项目实际验证过的版本（2026-11-05 的 CI 全绿）。
+          # 升 Gradle 属于另一件事，不应该混进这次同步逻辑的改动里。
+          flutter-version: '3.47.9'
           channel: stable
 
       - name: Flutter version
@@ -102,6 +112,8 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
+          # 与 dart-compile job 保持一致：固定 3.47.9，原因见上面的注释。
+          flutter-version: '3.47.9'
           channel: stable
 
       # 仓库 Secrets 里已有正式签名（ANDROID_KEYSTORE_BASE64 等四项），
