@@ -17,6 +17,13 @@ const _createCookiesTableSql = '''
     httpOnly INTEGER,
     PRIMARY KEY (name, domain, path)
   );
+''';
+
+/// 「这个 cookie 被删掉了」的记录，供 WebDAV 合并时判断哪些不该补回来。
+///
+/// 单独一条语句：sqlite3 的 `execute` 对多语句的行为依赖版本，
+/// 拆开写最稳妥。
+const _createCookieTombstoneSql = '''
   CREATE TABLE IF NOT EXISTS deleted_cookies (
     name TEXT NOT NULL,
     domain TEXT NOT NULL,
@@ -38,6 +45,7 @@ class CookieJarSql {
     try {
       await DatabaseGateway.instance.isolateOp(path, (db) {
         db.execute(_createCookiesTableSql);
+        db.execute(_createCookieTombstoneSql);
       });
     } on SqliteException catch (e) {
       if (e.extendedResultCode != 26 &&
@@ -50,6 +58,7 @@ class CookieJarSql {
       }
       await DatabaseGateway.instance.isolateOp(path, (db) {
         db.execute(_createCookiesTableSql);
+        db.execute(_createCookieTombstoneSql);
       });
     }
   }
