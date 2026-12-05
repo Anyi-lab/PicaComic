@@ -4,8 +4,6 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
-//import 'package:file_picker_ohos/file_picker_ohos.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_file_dialog/flutter_file_dialog.dart';
@@ -765,10 +763,13 @@ Future<bool> importData([String? filePath, bool force = false,
             LogLevel.info, "importData", "cookies merged, changed=$merged");
       }
       var downloadData = Directory("$path/dataTemp/download");
-      if (downloadData.existsSync()) {
+      if (downloadData.existsSync() && data[2].isNotEmpty) {
         // 不再 downloadPath.deleteSync(recursive: true) 清空本机下载目录 ——
         // 那会把用户已经下好的漫画整批删掉。改为按相对路径补齐，
         // 本机已有的文件保留。
+        //
+        // data[2] 为空说明拿不到下载目录（用户还没设置 / 存储不可用），
+        // 此时跳过而不是往当前工作目录里写。
         var added = SyncMerge.mergeDirectory(
           localDir: downloadPath.path,
           backupDir: downloadData.path,
@@ -814,7 +815,7 @@ Future<bool> importData([String? filePath, bool force = false,
     }, [
       path,
       filePath,
-      DownloadManager().path!,
+      DownloadManager().path ?? "",
       appdata.settings[46],
       (enableCheck ? "1" : "0"),
       // 日志文件路径：隔离区拿不到主 isolate 的静态 logFile，靠它接上。

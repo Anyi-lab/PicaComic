@@ -1169,6 +1169,27 @@ class LocalFavoritesManager {
       db.execute("""
         delete from folder_sync where folder_name == ?;
       """, [name]);
+      // 删文件夹前，先把里面每一条收藏都记成墓碑。
+      // 否则并集合并时，备份里的整个文件夹（连同里面所有条目）会原样复活 ——
+      // 用户看到的就是「删了一个收藏夹，同步一下它又回来了」。
+      try {
+        final rows = db.select('select target, type from "$name";');
+        // 用 epoch 毫秒而不是 getCurTime() 的本地时间字符串：
+        // 墓碑要跨设备比较，本地时间字符串在不同时区之间没有可比性。
+        final deletedAt = DateTime.now().millisecondsSinceEpoch.toString();
+        for (final row in rows) {
+          final target = row['target'];
+          final type = row['type'];
+          if (target == null || type == null) continue;
+          db.execute("""
+            insert or replace into deleted_items (folder, target, type, deleted_time)
+            values (?, ?, ?, ?);
+          """, [name, target, type, deletedAt]);
+        }
+      } catch (e) {
+        LogManager.addLog(LogLevel.error, "LocalFavorites",
+            "write folder tombstones failed: $e");
+      }
       db.execute("""
         drop table "$name";
       """);
@@ -1209,7 +1230,10 @@ class LocalFavoritesManager {
         // 必须按 _compatibleKeys 逐个写：同一个收藏可能以「旧版 int key」或
         // 「脚本 hashCode」的形式存在，而墓碑键是 (folder, target, type) 精确
         // 匹配 —— 只写 type.key 会漏掉其它表示形式，删除下次合并照样被打回来。
-        final deletedAt = getCurTime();
+        //
+        // 时间戳用 epoch 毫秒：墓碑要跨设备比较，本地时间字符串在不同时区
+        // 之间没有可比性（SyncMerge._tombstoneWins 会归一化后比较）。
+        final deletedAt = DateTime.now().millisecondsSinceEpoch.toString();
         for (final k in keys) {
           db.execute("""
             insert or replace into deleted_items (folder, target, type, deleted_time)

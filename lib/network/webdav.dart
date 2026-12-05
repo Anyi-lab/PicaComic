@@ -299,6 +299,19 @@ class Webdav {
     return e.toString().toLowerCase().contains('too many requests');
   }
 
+  /// 配置串是否完整可用（`url;user;password;path`）。
+  ///
+  /// 设置页在调上传/下载前先用它挡一道：配置不完整时 [_parseConfig] 返回
+  /// null，同步层按「未配置」直接返回 true，UI 就会误报「上传成功」。
+  static bool isConfigured(String? config) {
+    if (config == null) return false;
+    var configs = _parseConfig(config);
+    if (configs == null) return false;
+    // url 是必须的；用户名/密码允许为空（有些 WebDAV 开了匿名访问），
+    // 但地址为空一定不可用。
+    return configs[0].isNotEmpty;
+  }
+
   /// Parse the webdav config string `url;user;password;path`.
   ///
   /// Returns null when sync is not configured / disabled. Also tolerates the

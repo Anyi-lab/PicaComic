@@ -201,10 +201,37 @@ class SyncMerge {
   /// - 条目比墓碑新 → 用户删掉之后又重新收藏了 → 保留条目。
   ///
   /// 时间相同时按「删除优先」（同一秒内删除，视为用户最终意图是删）。
+  ///
+  /// 比较前先把两侧统一归一化成 epoch 毫秒（见 [_toEpochMs]）。直接按字符串
+  /// 比较是错的：收藏条目的 `time` 是本机本地时间 "yyyy-MM-dd HH:mm:ss"，
+  /// 跨时区设备（比如 UTC+8 和 UTC+0）相差 8 小时，会把「刚删的」判成
+  /// 「比条目还旧」，出现「删了加不回来」或「删了又回来」。
   static bool _tombstoneWins(String? tombstoneTime, String? itemTime) {
     if (tombstoneTime == null || tombstoneTime.isEmpty) return false;
     if (itemTime == null || itemTime.isEmpty) return true;
-    return tombstoneTime.compareTo(itemTime) >= 0;
+    final t = _toEpochMs(tombstoneTime);
+    final i = _toEpochMs(itemTime);
+    // 墓碑时间解析不出来时保守处理：不删（宁可留着，也不要误删）。
+    if (t == null) return false;
+    // 条目时间解析不出来时按原逻辑处理：删除优先。
+    if (i == null) return true;
+    return t >= i;
+  }
+
+  /// 把时间字符串归一化成 epoch 毫秒，兼容两种历史格式：
+  ///
+  /// - 纯数字：epoch 毫秒。新写入的墓碑用这个（`DateTime.now().millisecondsSinceEpoch`），
+  ///   带时区语义，跨设备无歧义。
+  /// - `yyyy-MM-dd HH:mm:ss`：本机本地时间。旧墓碑和收藏条目的 `time` 是这种，
+  ///   按本地时区解析成绝对时刻。
+  static int? _toEpochMs(String s) {
+    if (s.isEmpty) return null;
+    if (RegExp(r'^\d+$').hasMatch(s)) {
+      return int.tryParse(s);
+    }
+    // DateTime.parse 对 "yyyy-MM-dd HH:mm:ss" 也接受（空格分隔），
+    // 没有时区后缀时按本地时间解释，正是我们想要的。
+    return DateTime.tryParse(s)?.millisecondsSinceEpoch;
   }
 
   /// 把备份里的墓碑并进本机（同一个键取较新的删除时间），返回实际变化数。
@@ -509,6 +536,12 @@ class SyncMerge {
   /// `(name, domain, path)` 做并集：两边都有的取 `expires` 更晚的那份，
   /// 本机独有的原样保留。
   ///
+  /// **本机删过的 cookie 不会被补回来**：本机的 `deleted_cookies` 表记录着
+  /// 用户主动退出登录的条目，命中就跳过。否则「退出了，同步一下又自己登上了」。
+  ///
+  /// 注意墓碑**不跨设备合并**：A 机退出登录不应该把 B 机的账号也踢掉。
+  /// 所以这里只读本机的墓碑，不把备份里的墓碑搬进来。
+  ///
   /// 返回新增/更新的条数。
   static int mergeCookiesDb({
     required String localPath,
@@ -540,6 +573,14 @@ class SyncMerge {
           PRIMARY KEY (name, domain, path)
         );
       ''');
+      localDb.execute('''
+        CREATE TABLE IF NOT EXISTS deleted_cookies (
+          name TEXT NOT NULL,
+          domain TEXT NOT NULL,
+          path TEXT,
+          PRIMARY KEY (name, domain, path)
+        );
+      ''');
       final backupTables = _tables(backupDb);
       if (!backupTables.contains('cookies')) return 0;
       for (final row in backupDb.select('select * from cookies;')) {
@@ -547,6 +588,13 @@ class SyncMerge {
         final domain = row['domain'];
         if (name == null || domain == null) continue;
         final path = row['path'];
+        // 本机退出登录过的，不要从备份补回来。
+        final tomb = localDb.select(
+          'select 1 from deleted_cookies '
+          'where name == ? and domain == ? and path is ?;',
+          [name, domain, path],
+        );
+        if (tomb.isNotEmpty) continue;
         // 主键里的 path 可能为 NULL，SQLite 里 NULL 不参与相等比较，
         // 必须用 `is` 才能正确命中。
         final exist = localDb.select(

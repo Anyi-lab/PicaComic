@@ -1015,6 +1015,18 @@ void syncDataSettings(BuildContext context) {
                         isTesting = true;
                       });
                       var configStr = "$url;$username;$pwd;$path";
+                      // 配置不完整（比如只填了地址、没填用户名/密码）时
+                      // _parseConfig 会返回 null，同步层直接当成「未配置」
+                      // 返回 true —— 用户会看到「上传成功」，其实一个字节都
+                      // 没传。这里先挡一道，给出明确提示。
+                      if (!Webdav.isConfigured(configStr)) {
+                        setState(() {
+                          isTesting = false;
+                        });
+                        showToast(
+                            message: "服务器地址不能为空，请检查 WebDAV 配置".tl);
+                        return;
+                      }
                       var res = upload
                           ? await Webdav.uploadData(configStr)
                           : await Webdav.downloadData(configStr);
@@ -1205,6 +1217,16 @@ void syncDataSettings(BuildContext context) {
                             isTesting = true;
                           });
                           var configStr = "$url;$username;$pwd;$path";
+                          // 同上面的按钮：配置不完整时同步层会当成「未配置」
+                          // 返回 true，导致误报「上传成功」。
+                          if (!Webdav.isConfigured(configStr)) {
+                            setState(() {
+                              isTesting = false;
+                            });
+                            showToast(
+                                message: "服务器地址不能为空，请检查 WebDAV 配置".tl);
+                            return;
+                          }
                           var res = upload
                               ? await Webdav.uploadData(configStr)
                               : await Webdav.downloadData(configStr);
