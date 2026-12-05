@@ -23,6 +23,9 @@ void main() {
   setUpAll(() {
     // 单元测试跑在 dart VM 上，没有 Flutter 插件的 `sqlite3_flutter_libs`，
     // 需要自己把系统 libsqlite3 挂给 package:sqlite3。
+    // 只处理 Linux：CI 跑在 ubuntu 上，默认会去找 `libsqlite3.so`，
+    // 有些镜像只装了带版本号的 `libsqlite3.so.0`，两个都试一遍。
+    // macOS 自带 `/usr/lib/libsqlite3.dylib`，package:sqlite3 的默认逻辑就能找到。
     if (Platform.isLinux) {
       open.overrideFor(OperatingSystem.linux, () {
         for (final name in ['libsqlite3.so', 'libsqlite3.so.0']) {
@@ -33,17 +36,6 @@ void main() {
           }
         }
         throw StateError('libsqlite3 not found (apt install libsqlite3-dev)');
-      });
-    } else if (Platform.isMacOS) {
-      open.overrideFor(OperatingSystem.macos, () {
-        for (final name in ['libsqlite3.dylib', '/usr/lib/libsqlite3.dylib']) {
-          try {
-            return DynamicLibrary.open(name);
-          } catch (_) {
-            // 试下一个
-          }
-        }
-        throw StateError('libsqlite3 not found');
       });
     }
   });

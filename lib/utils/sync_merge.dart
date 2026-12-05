@@ -337,7 +337,13 @@ class SyncMerge {
         );
         if (exist.isEmpty) continue;
         // 删掉之后又重新收藏的，不能删（条目比墓碑新）。
+        //
+        // 同时把这条墓碑撤销掉：条目已经比它新，墓碑就没有意义了，
+        // 留着只会一直参与后续每一轮比对 —— 万一将来条目的 time 被
+        // 别的逻辑改小（比如批量刷新更新时间），它就会突然生效、
+        // 把用户还在的收藏删掉。这里顺手清掉，属于自愈。
         if (!_tombstoneWins(entry.value, exist.first['time'] as String?)) {
+          _deleteTombstone(localDb, folder, target, type);
           continue;
         }
         localDb.execute(
