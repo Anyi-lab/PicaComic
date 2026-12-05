@@ -375,6 +375,24 @@ List<String> _getTablesWithDB(Database db) {
       .toList();
 }
 
+/// 不是收藏文件夹的元数据表。
+///
+/// - `folder_sync` / `folder_order`：文件夹的同步状态与排序
+/// - `deleted_items`：删除墓碑（记录用户删掉了哪些收藏，见 [_checkAndCreate]）
+const Set<String> _metaTables = {
+  'folder_sync',
+  'folder_order',
+  'deleted_items',
+};
+
+/// 枚举「有哪些收藏夹」时用这个。
+///
+/// 必须排除元数据表，否则 `deleted_items` 会在 UI 上显示成一个名叫
+/// "deleted_items" 的收藏夹，点进去还会因为列名对不上而报错。
+List<String> _getFolderTablesWithDB(Database db) {
+  return _getTablesWithDB(db)..removeWhere(_metaTables.contains);
+}
+
 void _migrateFollowUpdatesFields(Database db, List<String> tables) {
   for (var table in tables) {
     var columns = db.select('PRAGMA table_info("$table");');
@@ -414,8 +432,31 @@ void _checkAndCreate(Database db) {
       );
     """);
   }
+  // 「删除墓碑」表：记录用户删掉的收藏条目。
+  //
+  // 为什么需要它：多设备同步用的是**并集合并**（SyncMerge.mergeFavoriteDb），
+  // 只增不减 —— 本机删掉一条，服务器/另一台设备上还留着，下次合并就把它
+  // 原样搬回来。表现就是「删了又回来，根本删不掉」。
+  //
+  // 有了这张表，删除就变成了一条**可以同步的记录**：合并时先看墓碑，
+  // 被标记删掉的条目不再从备份里补回来，本机已有的也会被清掉。
+  //
+  // 时间戳用于区分「删掉」和「删掉之后又重新收藏」：只有墓碑比条目的
+  // time 新，删除才算数；否则说明用户后来又把这本加回来了。
+  if (!tables.contains('deleted_items')) {
+    db.execute("""
+      create table deleted_items (
+        folder text,
+        target text,
+        type int,
+        deleted_time TEXT,
+        primary key (folder, target, type)
+      );
+    """);
+  }
   tables.remove('folder_sync');
   tables.remove('folder_order');
+  tables.remove('deleted_items');
   if (tables.isEmpty) return;
   var testTable = tables.first;
   var res = db.select("""
@@ -454,9 +495,7 @@ void _checkAndCreate(Database db) {
 }
 
 Map<String, dynamic> _readLocalFavoritesSnapshot(Database db) {
-  final folders = _getTablesWithDB(db)
-    ..remove('folder_sync')
-    ..remove('folder_order');
+  final folders = _getFolderTablesWithDB(db);
   final savedFolderOrder = <String, int>{
     for (final row in db.select("SELECT * FROM folder_order"))
       row['folder_name'] as String: row['order_value'] as int? ?? 0,
@@ -602,11 +641,40 @@ class LocalFavoritesManager {
     Webdav.uploadData();
   }
 
+  /// 同步合并前调用：等本机所有挂起的写入落盘。
+  ///
+  /// 合并（[SyncMerge.mergeFavoriteDb]）是直接对 `local_favorite.db` 文件做
+  /// SQL 读写，必须确保此前排队中的写入都已经提交，否则会出现
+  /// 「刚加的收藏被合并进程覆盖掉」。
+  ///
+  /// 注意：本管理器不长期持有数据库连接（每次操作都经
+  /// [DatabaseGateway.isolateOp] 打开-用完-关闭），所以这里不需要 dispose，
+  /// 只需要把 `_lastWrite` 等干净。
+  Future<void> flushForMerge() async {
+    try {
+      await _lastWrite;
+    } catch (e, s) {
+      LogManager.addLog(
+          LogLevel.error, "LocalFavoritesManager", "flushForMerge: $e\n$s");
+    }
+  }
+
+  /// 合并结束后调用：丢弃内存快照，从磁盘重新加载。
+  ///
+  /// 合并过程改的是数据库文件，内存里的 `_comics` 等快照已经过期；
+  /// 不重载就会出现「数据已经合并进来了，UI 上却看不到」。
+  Future<void> reloadAfterMerge() async {
+    await init();
+    updateUI();
+  }
+
   /// read data from json file or temp db.
   ///
-  /// This function will delete current database, then create a new one, finally
-  /// import data.
-  Future<void> readData() async {
+  /// 为 false（默认）时保留旧行为：先清空当前数据库再重建。
+  ///
+  /// [merge] 为 true 时**不清空**现有收藏，只把备份里本机还没有的条目补进来
+  /// （多设备同步必须用合并模式，否则 A 机 B 机各自收藏会互相覆盖丢数据）。
+  Future<void> readData({bool merge = false}) async {
     var file = File("${App.dataPath}/localFavorite");
     if (file.existsSync()) {
       Map<String, List<FavoriteItem>> allComics = {};
@@ -625,12 +693,21 @@ class LocalFavoritesManager {
           allComics[key] = comics.toList();
         }
 
-        await clearAll();
+        if (!merge) {
+          await clearAll();
+        }
 
         for (var folder in allComics.keys) {
-          createFolder(folder, true);
+          if (!folderNames.contains(folder)) {
+            createFolder(folder, true);
+          }
           var comics = allComics[folder]!;
           for (int i = 0; i < comics.length; i++) {
+            // 合并模式：本机已有的条目跳过，避免把本机较新的数据冲掉。
+            if (merge &&
+                comicExists(folder, comics[i].target, comics[i].type.key)) {
+              continue;
+            }
             addComic(folder, comics[i]);
           }
         }
@@ -646,9 +723,7 @@ class LocalFavoritesManager {
           .isolateOp<Map<String, dynamic>>(file.path, (db) {
         final tables = _getTablesWithDB(db);
         final hasFolderOrder = tables.contains('folder_order');
-        final folders = List<String>.from(tables)
-          ..remove('folder_sync')
-          ..remove('folder_order');
+        final folders = _getFolderTablesWithDB(db);
         final tableFolders = List<String>.from(folders);
         final folderToOrder = <String, int>{};
         for (final folder in folders) {
@@ -989,6 +1064,16 @@ class LocalFavoritesManager {
           insert into "$folder" (target, name, author, type, tags, cover_path, time, display_order)
           values (?, ?, ?, ?, ?, ?, ?, ?);
         """, values);
+        // 重新收藏时撤销墓碑：否则下次合并会按「已删除」把它再删一次，
+        // 表现为「加回来过一会儿又没了」。
+        try {
+          db.execute("""
+            delete from deleted_items
+            where folder == ? and target == ? and type == ?;
+          """, [folder, comic.target, comic.type.key]);
+        } catch (_) {
+          // 旧库可能还没建这张表，忽略即可。
+        }
       }),
       upload: true,
     );
@@ -1084,6 +1169,22 @@ class LocalFavoritesManager {
           delete from "$folder"
           where target == ? and type in (${List.filled(keys.length, '?').join(',')});
         """, [target, ...keys]);
+        // 记下「这条被删了」。
+        //
+        // 同步是并集合并（只增不减），不留墓碑的话，服务器或另一台设备上还
+        // 留着这条，下次合并就原样搬回来 —— 表现为「删了又回来，怎么都删不掉」。
+        // 有了墓碑，删除本身也成了一条可以同步的记录。
+        //
+        // 必须按 _compatibleKeys 逐个写：同一个收藏可能以「旧版 int key」或
+        // 「脚本 hashCode」的形式存在，而墓碑键是 (folder, target, type) 精确
+        // 匹配 —— 只写 type.key 会漏掉其它表示形式，删除下次合并照样被打回来。
+        final deletedAt = getCurTime();
+        for (final k in keys) {
+          db.execute("""
+            insert or replace into deleted_items (folder, target, type, deleted_time)
+            values (?, ?, ?, ?);
+          """, [folder, target, k, deletedAt]);
+        }
       }),
       upload: true,
     );
