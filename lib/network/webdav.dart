@@ -98,22 +98,51 @@ class Webdav {
   /// Human-readable reason for the most recent sync failure, shown to the user.
   static String? lastError;
 
+  /// 上传期间又被要求上传一次（比如连续点了几个收藏）。
+  ///
+  /// 旧实现直接把后来的请求丢掉，结果是「最后一次改动没传上去，要等下一次
+  /// 触发」。这里改成记一个待办：当前这轮结束后再补跑一次，既不排队等待
+  /// （避免自等死锁），也不会漏掉最后一次状态。
+  static bool _pendingUpload = false;
+
+  /// 是否正处于「上传前的预合并」里。
+  ///
+  /// 预合并会走 importData → 重载收藏 → 一串 addComic → saveData() → 回到
+  /// uploadData。这些是合并过程的副作用，不是用户新加的收藏，不该触发补传，
+  /// 否则每次预合并都会多传一轮。
+  static bool _inPreMerge = false;
+
   /// Sync current data to webdav server. Return true if success.
   static Future<bool> uploadData([String? config]) async {
-    // 已经有一次上传在跑：直接跳过，不排队等待。
+    // 已经有一次上传在跑：记下「还有新的改动」，不排队等待。
     //
     // 旧实现在这种情况会 `while (_isOperating) await ...` 自等 —— 因为
     // _uploadInternal 内部的「上传前预合并」会走 importData → 恢复收藏/
     // 历史 → 触发 saveData() → 回到这里，形成死锁。
-    // 同步本身是「最后一次为准」的幂等操作，重入直接返回即可。
+    // 同步本身是「最后一次为准」的幂等操作，重入时不等待，但要在本轮结束后补一次。
     if (_isOperating) {
+      if (!_inPreMerge) {
+        _pendingUpload = true;
+      }
       return true;
     }
     _isOperating = true;
     try {
-      return await _uploadInternal(config);
+      var result = await _uploadInternal(config);
+      // 本轮跑完时若又攒了新的改动，补传一次（只补一轮，避免无休止地转）。
+      if (_pendingUpload) {
+        _pendingUpload = false;
+        try {
+          result = await _uploadInternal(config) && result;
+        } catch (e, s) {
+          LogManager.addLog(LogLevel.error, "Sync",
+              "Follow-up upload after concurrent change failed.\n$e\n$s");
+        }
+      }
+      return result;
     } finally {
       _isOperating = false;
+      _pendingUpload = false;
     }
   }
 
@@ -201,8 +230,15 @@ class Webdav {
             // 后者是关键：此刻本机 settings 才是权威值（用户可能刚改完底栏、
             // 翻页方式，正要点上传）。若允许备份里的设置覆盖本机，用户会遇到
             // 「一上传，刚改的设置就变回服务器的旧值」——正是之前的核心困扰。
-            var merged =
-                await importData("$cachePath/picadata", true, false);
+            bool merged;
+            // 标记「正在预合并」：这段时间里由重载收藏触发的 uploadData
+            // 都是合并的副作用，不该记成「还有新改动要补传」。
+            _inPreMerge = true;
+            try {
+              merged = await importData("$cachePath/picadata", true, false);
+            } finally {
+              _inPreMerge = false;
+            }
             if (!merged) {
               mergeOk = false;
               mergeFailed = true;
@@ -547,6 +583,10 @@ class Webdav {
       }
     } finally {
       _isOperating = false;
+      // 下载/合并过程中，重载收藏会触发一串 addComic → saveData() → uploadData()，
+      // 那些请求被重入保护挡掉了，顺手把待办标记清掉 —— 合并结果在 downloadData
+      // 末尾本来就会回推一次，这里不需要再补一轮。
+      _pendingUpload = false;
     }
   }
 
