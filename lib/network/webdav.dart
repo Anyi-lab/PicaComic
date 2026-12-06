@@ -66,30 +66,76 @@ Future<bool> _retryZone(Future<bool> Function() fn) async {
 /// 由 [Webdav] 在失败时设置，供 [_retryZone] 判断是否值得继续重试。
 bool lastSyncErrorWasRateLimit = false;
 
-/// 服务器上保留的备份份数（含刚写入的那一份）。
+/// 服务器上保留的**日期**数量（不是份数，也不是「最近几天」）。
 ///
-/// 留几份而不是只留 1 份的理由：预合并失败、备份被写坏、误点上传时，
-/// 服务器上还能找到上一版可回滚的快照。只留 1 份等于没有退路。
+/// 规则：同一天的所有备份只留最新那一份，不同日期各留一份，最多留 [保留日期数] 个日期。
 ///
-/// **这里从 3 改成 10**：master 原来的清理逻辑是「只删同一天里多出来的」，
-/// 跨天的备份会一直累积；改成固定份数之后，用户以前攒下的旧备份会在
-/// 几次上传内被删光 —— 真出事的时候反而没有可回滚的点了（实测就遇到了：
-/// 出事之后想找一份好的旧备份，发现服务器上只剩最近三份）。
-/// 备份本身不大，多留几份的成本远低于丢数据的成本。
-const int _keepBackups = 10;
-
-/// 服务器上备份总数的硬上限。
+/// 关键区别 —— 数的是「有备份的日期」，不是日历上往前推几天：
+///   天天用：保留最近 3 天，共 3 份。
+///   一周开一次：保留最近 3 次打开产生的 3 个日期（跨度可能是三周），仍然是 3 份。
+/// 所以哪怕隔了很久才打开一次 App，也绝不会出现「只剩一份」的情况 —— 只要历史上
+/// 传过 3 个不同日期，就一定还有 3 份。
 ///
-/// 只保留「最近 N 份」是不够的：每次点收藏都会触发一次上传、生成一个新文件，
-/// 十几次操作就能把几天前的好备份全部挤掉。所以更早的备份按「每天留最新一份」
-/// 的方式保留，再给一个总上限兜底。备份本身只有几 MB，留几十份的成本可以忽略。
-const int _maxBackups = 60;
+/// 为什么不是「只留最近 N 份」：收藏一变就上传一次，十几次操作就能把几天前的
+/// 备份全部挤掉。按日期分组后，同一天的中间产物被折叠，跨天的保留，总量恒定在 3 份。
+const int _keepDays = 3;
 
 /// 从远端路径里取出版本号，用于排序；取不到时按 0 处理。
 int _backupVersion(String path) {
   var name = path.split('/').last;
   var match = RegExp(r'^(\d+)').firstMatch(name);
   return int.tryParse(match?.group(1) ?? '') ?? 0;
+}
+
+/// 备份属于哪一天，返回 `yyyyMMdd` 形式的整数；认不出来时返回 -1。
+///
+/// 版本号是上传时的**秒级**时间戳（见 [Webdav._uploadInternal] 里的
+/// `millisecondsSinceEpoch ~/ 1000`），所以能还原出日期。
+///
+/// 必须转成本地时间再取日期：master 老代码直接 `version ~/ 86400` 得到的是
+/// **UTC 日**，东八区要到早上 08:00 才跨天 —— 于是「今早传的」和「今下午传的」
+/// 被判成两个不同的日子，同一天里堆一堆文件，而真正的跨天旧文件反而删不掉。
+int _backupDay(String path) {
+  final seconds = _backupVersion(path);
+  if (seconds <= 0) return -1;
+  final t = DateTime.fromMillisecondsSinceEpoch(seconds * 1000).toLocal();
+  return t.year * 10000 + t.month * 100 + t.day;
+}
+
+/// 从服务器上已有的备份里挑出**应该删除**的那些。
+///
+/// 规则：按日期分组，同一天只留版本号最大的那份；连同本次新写入的
+/// [newVersion] 所占的那一天，总共最多保留 [keepDays] 个不同的日期。
+///
+/// 数的是「有备份的日期」，不是日历上往前推几天：
+///   天天用   → 保留最近 3 天，共 3 份。
+///   一周开一次 → 保留最近 3 次上传产生的 3 个日期，仍然只有 3 份。
+/// 所以隔很久才打开一次 App，也绝不会出现「只剩一份」的情况。
+///
+/// 认不出日期的文件一律不删 —— 宁可留着，也不动来路不明的备份。
+@visibleForTesting
+List<String> backupsToDelete({
+  required Iterable<String> paths,
+  required String newVersion,
+  int keepDays = _keepDays,
+}) {
+  final sorted = paths.toList()
+    ..sort((a, b) => _backupVersion(b).compareTo(_backupVersion(a)));
+  final newDay = _backupDay("$newVersion.picadata");
+  final keptDays = <int>[if (newDay >= 0) newDay];
+  final toDelete = <String>[];
+  for (final path in sorted) {
+    final day = _backupDay(path);
+    if (day < 0) continue;
+    if (keptDays.contains(day)) {
+      toDelete.add(path); // 这一天已经有更新的那份了
+    } else if (keptDays.length < keepDays) {
+      keptDays.add(day); // 新的一天，占一个名额
+    } else {
+      toDelete.add(path); // 超出保留的日期数
+    }
+  }
+  return toDelete;
 }
 
 class Webdav {
@@ -266,8 +312,8 @@ class Webdav {
           (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
       appdata.updateSettings(false);
       var files = await client.readDir(configs[3]);
-      // 备份文件名是 "<unix秒>.picadata"。清理策略：服务器上只保留最近
-      // [_keepBackups] 份，更旧的删除（留几份当回滚点）。
+      // 备份文件名是 "<unix秒>.picadata"。清理策略：按日期分组，同一天只留
+      // 最新一份，最多保留 [_keepDays] 个不同的日期。
       //
       // 旧实现用 `int.parse(version) ~/ 86400 == now ~/ 86400` 判断"同一天"，
       // 看似合理，实则有个致命 bug：86400 秒切分的是 **UTC 日**，而中国是
@@ -279,8 +325,8 @@ class Webdav {
       // 回推会生成一个新时间戳文件，此时服务器上恰好有 **1 个**旧文件。
       // 早期版本写的是 `stale.length > 1 ? stale.sublist(0, stale.length - 1) : []`
       // —— stale 只有 1 个时直接不删，于是"回推"永远留下一对文件。
-      // 正确做法：本次要写的版本之外，只保留最近若干份（见 [_keepBackups]），
-      // 更旧的才删。
+      // 正确做法：本次要写的版本之外，按日期分组保留（见 [_keepDays]），
+      // 同一天的旧文件和超出日期数的才删。
       var newVersion = appdata.settings[46];
       // 收集所有"不是本次要写入版本"的旧备份，稍后新文件写成功再统一清理。
       var stale = <String>[];
@@ -321,26 +367,12 @@ class Webdav {
             "Pre-upload merge unavailable, keeping ${stale.length} old backup(s).");
         stale.clear();
       } else {
-        // 保留策略：最新的 [_keepBackups] 份全留；更早的「每天只留最新一份」；
-        // 总数不超过 [_maxBackups]。
-        //
-        // 为什么不是简单地「只留最近 N 份」：收藏一变就上传一次，十几次操作
-        // 就会把几天前的备份全部挤掉 —— 真出事时反而找不到可回滚的点。
-        stale.sort((a, b) => _backupVersion(b).compareTo(_backupVersion(a)));
-        final toDelete = <String>[];
-        final seenDays = <int>{};
-        var kept = 1; // 本次刚写入的那一份
-        for (var i = 0; i < stale.length; i++) {
-          final version = _backupVersion(stale[i]);
-          final firstOfDay = seenDays.add(version ~/ 86400);
-          final inRecentWindow = i < _keepBackups - 1;
-          if (kept < _maxBackups && (inRecentWindow || firstOfDay)) {
-            kept++;
-            continue;
-          }
-          toDelete.add(stale[i]);
-        }
-        stale = toDelete;
+        // 保留策略：按日期分组，同一天只留最新一份，最多留 [_keepDays] 个日期。
+        // 具体判断在 [backupsToDelete] 里，这里只负责调用。
+        stale = backupsToDelete(
+          paths: stale,
+          newVersion: appdata.settings[46],
+        );
       }
       // 先写入新版本，成功之后再清理旧文件。
       // 顺序很重要：若先删旧再写新，一旦写入失败（网络中断/配额满）就会

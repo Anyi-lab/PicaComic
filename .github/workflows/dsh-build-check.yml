@@ -109,8 +109,8 @@ jobs:
       - name: flutter pub get
         run: flutter pub get
 
-      - name: flutter test (sync merge)
-        run: flutter test test/sync_merge_test.dart --reporter expanded
+      - name: flutter test (sync merge + backup prune)
+        run: flutter test test/sync_merge_test.dart test/webdav_backup_prune_test.dart --reporter expanded
 
   android:
     name: android apk (${{ matrix.mode }})
