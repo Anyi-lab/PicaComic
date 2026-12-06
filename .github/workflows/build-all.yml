@@ -93,6 +93,26 @@ jobs:
         if: contains(fromJSON('["ios","macos"]'), matrix.platform)
         run: flutter config --no-enable-swift-package-manager
 
+      # 抬高最低系统版本，只在 CI 的工作区里改，不动仓库里的工程文件。
+      #
+      # flutter_onnxruntime 的 podspec 要求 iOS 16.0 / macOS 14.0，
+      # 而工程现在写的是 iOS 12.0（Podfile 13.0）/ macOS 12.4：
+      #   "Specs ... required a higher minimum deployment target"
+      #   "The plugin flutter_onnxruntime requires a higher minimum macOS deployment version"
+      # 真正提高最低系统版本是产品决定，所以这里只做构建期绕过。
+      - name: Raise deployment target (ios/macos)
+        if: contains(fromJSON('["ios","macos"]'), matrix.platform)
+        run: |
+          sed -i '' -e "s/^platform :ios,.*/platform :ios, '16.0'/" ios/Podfile
+          sed -i '' -e "s/^platform :osx,.*/platform :osx, '14.0'/" macos/Podfile
+          sed -i '' -e 's/IPHONEOS_DEPLOYMENT_TARGET = 12.0;/IPHONEOS_DEPLOYMENT_TARGET = 16.0;/g' \
+            ios/Runner.xcodeproj/project.pbxproj
+          sed -i '' -e 's/MACOSX_DEPLOYMENT_TARGET = 12.4;/MACOSX_DEPLOYMENT_TARGET = 14.0;/g' \
+            macos/Runner.xcodeproj/project.pbxproj
+          grep -n '^platform' ios/Podfile macos/Podfile
+          grep -c 'IPHONEOS_DEPLOYMENT_TARGET = 16.0' ios/Runner.xcodeproj/project.pbxproj
+          grep -c 'MACOSX_DEPLOYMENT_TARGET = 14.0' macos/Runner.xcodeproj/project.pbxproj
+
       - name: Prepare Android signing
         if: matrix.platform == 'android'
         env:
