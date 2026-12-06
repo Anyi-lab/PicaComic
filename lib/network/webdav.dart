@@ -616,9 +616,28 @@ class Webdav {
     } finally {
       _isOperating = false;
       // 下载/合并过程中，重载收藏会触发一串 addComic → saveData() → uploadData()，
-      // 那些请求被重入保护挡掉了，顺手把待办标记清掉 —— 合并结果在 downloadData
-      // 末尾本来就会回推一次，这里不需要再补一轮。
+      // 那些请求被重入保护挡掉了，只留下一个待办标记。
+      //
+      // 这里**不能无条件清掉**：末尾那次回推只在 `lastImportMergedSomething`
+      // 为真时才执行 —— 也就是「服务器上有本机缺的东西」。如果服务器备份只是
+      // 本机的子集（最常见：本机刚加了收藏，服务器还是旧的），回推根本不会跑，
+      // 此时清掉标记就等于把用户在下载期间新增的收藏丢了，要等到下次有别的
+      // 操作触发上传才会同步出去。
+      //
+      // 补传走 microtask：本函数的返回值已经确定，不能在这里 await 拖住调用方；
+      // 失败只记日志，下次改动会再触发。
+      final pending = _pendingUpload;
       _pendingUpload = false;
+      if (pending) {
+        Future.microtask(() async {
+          try {
+            await uploadData();
+          } catch (e, s) {
+            LogManager.addLog(LogLevel.error, "Sync",
+                "Follow-up upload after download failed.\n$e\n$s");
+          }
+        });
+      }
     }
   }
 

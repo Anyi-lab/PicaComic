@@ -572,9 +572,9 @@ class LocalFavoritesManager {
 
   /// 加载收藏库。
   ///
-  /// [merge] 透传给 [readData]：为 true 时不清空本机收藏，只补入备份里
-  /// 本机没有的条目。**同步合并后重载必须传 true**，否则 readData 默认走
-  /// 旧的「先 clearAll 再重建」逻辑，会把刚合并进来的本机独有收藏清掉。
+  /// [merge] 透传给 [readData]。注意：**它已经不再决定「清不清空本机」**——
+  /// [readData] 现在恒定是合并语义，永远不会 DROP 本机收藏。参数保留只是
+  /// 为了不改动调用方签名，两种取值的行为已经一致。
   Future<void> init({bool merge = false}) async {
     final snapshot = await DatabaseGateway.instance
         .isolateOp<Map<String, dynamic>>(_dbPath, (db) {
@@ -697,10 +697,11 @@ class LocalFavoritesManager {
 
   /// read data from json file or temp db.
   ///
-  /// 为 false（默认）时保留旧行为：先清空当前数据库再重建。
+  /// **恒定合并**：只把本机没有的条目补进来，永不删除本机收藏。
+  /// 需要真正清空时走「设置 → 清除所有数据」，那条路径会显式调用 [clearAll]。
   ///
-  /// [merge] 为 true 时**不清空**现有收藏，只把备份里本机还没有的条目补进来
-  /// （多设备同步必须用合并模式，否则 A 机 B 机各自收藏会互相覆盖丢数据）。
+  /// [merge] 已不影响行为（[addComic] 内部本来就会跳过已存在的 target），
+  /// 保留参数仅为不改动调用方签名。
   Future<void> readData({bool merge = false}) async {
     var file = File("${App.dataPath}/localFavorite");
     if (file.existsSync()) {
