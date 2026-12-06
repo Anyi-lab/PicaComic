@@ -151,6 +151,10 @@ class Webdav {
       // 上传成功后 settings[46] 就是服务器最新版本号，因此只有「别的设备推了
       // 新版本」才会真正触发一次预合并。
       var mergeOk = true;
+      // 预合并「因为出错而没做成」，与「故意跳过」要分开对待：
+      //   - 跳过（有下载任务在跑）：本机数据是可信的，照旧上传
+      //   - 出错：本机数据是否完整**未知**，绝不能拿它去盖服务器
+      var mergeFailed = false;
       // 有下载任务在跑时跳过预合并。
       //
       // importData 内部会 `DownloadManager().dispose()` 再 `init()`，
@@ -188,6 +192,7 @@ class Webdav {
                 await importData("$cachePath/picadata", true, false);
             if (!merged) {
               mergeOk = false;
+              mergeFailed = true;
               LogManager.addLog(LogLevel.error, "Sync",
                   "Pre-upload merge failed, fallback to plain upload.");
             }
@@ -195,7 +200,11 @@ class Webdav {
         } catch (e) {
           // 服务器上没有备份、或拉取失败 —— 都不是致命错误，继续按普通上传走。
           // 但要记下「合并没做成」，后面就不会删旧备份。
+          //
+          // 这里同样标记 mergeFailed：拉取失败意味着「本机可能不是服务器的
+          // 超集」（别设备可能刚推了新数据），此时把本机写上去就会盖掉它。
           mergeOk = false;
+          mergeFailed = true;
           LogManager.addLog(
               LogLevel.info, "Sync", "Pre-upload merge skipped: $e");
         }
@@ -203,6 +212,7 @@ class Webdav {
       // 预合并完成后才刷新版本号，作为本次备份的文件名。
       // 顺序不能提前：上面的 importData 会写 settings[46]，
       // 若先取时间戳就会被它覆盖掉。
+      final previousVersion = appdata.settings[46];
       appdata.settings[46] =
           (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
       appdata.updateSettings(false);
@@ -232,6 +242,27 @@ class Webdav {
         if (!version.isNum) continue;
         if (version == newVersion) continue;
         stale.add(file.path!);
+      }
+      // 安全闸门：预合并**出错**、而服务器上已经存在备份 —— 这次绝对不写。
+      //
+      // 典型场景就是用户报的那个「一同步收藏全没了」：
+      // 刚装的 App 收藏库是空的，预合并一旦失败（拉不到备份 / 合并抛异常），
+      // 旧逻辑仍然照常上传，于是用一份空库覆盖了服务器；而且新文件名的时间戳
+      // 更新，别的设备下次同步会优先取它 —— 表现就是「所有收藏都没了」。
+      //
+      // 这里宁可这次不上传、让 UI 报错，也不能拿一份**来路不明**的数据去
+      // 覆盖服务器上唯一可信的备份。首次上传（服务器上还没有任何备份）不受
+      // 影响，那是正常路径。
+      if (mergeFailed && files.isNotEmpty) {
+        // 版本号刚才已经被推进成「本次准备写入的名字」，但这次不写了，
+        // 必须还原 —— 否则下次自动同步会以为本机已经是最新版而不再下载。
+        appdata.settings[46] = previousVersion;
+        appdata.updateSettings(false);
+        lastError = "同步前的合并没有成功，为保护服务器上的备份，本次已取消上传";
+        LogManager.addLog(LogLevel.error, "Sync",
+            "Abort upload: pre-upload merge failed while the server already "
+            "has ${files.length} backup(s). Refusing to overwrite them.");
+        return false;
       }
       if (!mergeOk) {
         // 预合并没有成功：本机不一定是服务器那份的超集，此时删旧备份等于
