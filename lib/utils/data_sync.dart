@@ -40,7 +40,9 @@ class DataSync extends StateController {
     update();
 
     try {
-      var result = await Webdav.uploadData();
+      // 手动点「上传」：跳过防抖窗口，立刻执行。
+      // 顺手把攒着的自动改动一起带上（同一份快照，不会多传一次）。
+      var result = await Webdav.uploadData(null, true);
       if (!result) {
         _lastError = 'Upload failed';
       }

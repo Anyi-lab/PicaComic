@@ -176,6 +176,17 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         Future.delayed(const Duration(milliseconds: 200), checkClipboard);
       }
 
+      // 切到后台 / 隐藏时把攒着的改动发出去。
+      //
+      // 上传有 20 秒防抖窗口，移动端进程随时可能被系统回收 —— 不在这里
+      // 主动 flush，用户「加完收藏立刻切走」的改动就要等到下次打开 App
+      // 有别的操作才同步。detached 也带上，尽最后一点努力。
+      if (state == AppLifecycleState.paused ||
+          state == AppLifecycleState.hidden ||
+          state == AppLifecycleState.detached) {
+        Webdav.flushPendingUpload();
+      }
+
       if (DateTime.now().millisecondsSinceEpoch - time.millisecondsSinceEpoch >
           7200000) {
         Webdav.syncData();

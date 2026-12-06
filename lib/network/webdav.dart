@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:dio/dio.dart' show DioException;
@@ -158,8 +159,53 @@ class Webdav {
   /// 否则每次预合并都会多传一轮。
   static bool _inPreMerge = false;
 
+  /// 自动上传的防抖窗口。
+  ///
+  /// 原来收藏一变就直接上传：点一次收藏 = 打包几 MB 的 zip + 一次完整 PUT，
+  /// 连续点十几本就是十几次往返，还会把服务器上的备份刷成一堆同一天的副本。
+  ///
+  /// 攒 20 秒再发：这期间再有改动就重置窗口，静默 20 秒后一次性传完。
+  /// 手动同步、切后台、退出前都会走 [flushPendingUpload] 立刻发，不等窗口。
+  ///
+  /// 已知缺口：进程被系统直接杀掉时窗口里的改动不会发出去。但本机数据是
+  /// 完整的，下次任何操作都会重新触发，不会丢数据 —— 只是「晚一点同步」。
+  static Timer? _debounce;
+  static const Duration _debounceDelay = Duration(seconds: 20);
+
+  static void _scheduleUpload() {
+    // 没配置就别起定时器 —— 否则每次改设置都会在 20 秒后空跑一次解析。
+    // settings[45] 是 dynamic，先做类型检查再交给 _parseConfig。
+    final config = appdata.settings[45];
+    if (config is! String || _parseConfig(config) == null) return;
+    _debounce?.cancel();
+    _debounce = Timer(_debounceDelay, () {
+      _debounce = null;
+      uploadData(null, true);
+    });
+  }
+
+  /// 把攒着的改动立刻传上去（切后台 / 退出 / 手动同步前调用）。
+  ///
+  /// 没有待发改动时直接返回 true，不产生任何网络请求。
+  static Future<bool> flushPendingUpload() {
+    if (_debounce?.isActive != true) {
+      return Future.value(true);
+    }
+    _debounce!.cancel();
+    _debounce = null;
+    return uploadData(null, true);
+  }
+
   /// Sync current data to webdav server. Return true if success.
-  static Future<bool> uploadData([String? config]) async {
+  ///
+  /// [immediate] 为 false（默认）且没有显式传 [config] 时，只登记一次
+  /// 「有待上传的改动」，由防抖窗口决定何时真正发出。传了 [config]
+  /// 一定是设置页的手动操作，无条件立即执行。
+  static Future<bool> uploadData([String? config, bool immediate = false]) async {
+    if (!immediate && config == null) {
+      _scheduleUpload();
+      return true;
+    }
     // 已经有一次上传在跑：记下「还有新的改动」，不排队等待。
     //
     // 旧实现在这种情况会 `while (_isOperating) await ...` 自等 —— 因为
@@ -214,7 +260,13 @@ class Webdav {
     // 部分服务器（nginx 系、部分 WebDAV 网关）对 text/plain 的 PUT 直接拒绝，
     // 二进制类型最通用。
     client.setHeaders({'content-type': 'application/octet-stream'});
+    // 只设连接超时是不够的：连接建立之后，服务器或中间代理可能再也不回包，
+    // 请求会无限期挂着，`_isOperating` 永远不释放 —— 后续每次同步都被重入
+    // 保护挡掉，表现就是「同步卡住不动，重启 App 才恢复」。
+    // 发送/接收各给 60 秒：备份通常几 MB，正常网络远用不到。
     client.setConnectTimeout(15000);
+    client.setSendTimeout(60000);
+    client.setReceiveTimeout(60000);
     try {
       // 储存路径不存在时自动创建；失败不阻断上传（目录可能本来就存在）。
       try {
@@ -530,7 +582,13 @@ class Webdav {
       }
       LogManager.addLog(LogLevel.info, "network", "Downloading Data");
       var client = _newAuthedClient(configs[0], configs[1], configs[2]);
-      client.setConnectTimeout(15000);
+      // 只设连接超时是不够的：连接建立之后，服务器或中间代理可能再也不回包，
+    // 请求会无限期挂着，`_isOperating` 永远不释放 —— 后续每次同步都被重入
+    // 保护挡掉，表现就是「同步卡住不动，重启 App 才恢复」。
+    // 发送/接收各给 60 秒：备份通常几 MB，正常网络远用不到。
+    client.setConnectTimeout(15000);
+    client.setSendTimeout(60000);
+    client.setReceiveTimeout(60000);
       try {
         var files = await client.readDir(configs[3]);
         int? maxVersion;
@@ -631,7 +689,8 @@ class Webdav {
       if (pending) {
         Future.microtask(() async {
           try {
-            await uploadData();
+            // immediate: 这里已经等过一次下载了，不能再进防抖窗口。
+            await uploadData(null, true);
           } catch (e, s) {
             LogManager.addLog(LogLevel.error, "Sync",
                 "Follow-up upload after download failed.\n$e\n$s");
