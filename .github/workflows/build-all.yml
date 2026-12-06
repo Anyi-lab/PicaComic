@@ -1,0 +1,252 @@
+name: Build All Clients
+
+# 一次把五个平台全编出来，产物挂在本轮 run 的 Artifacts 里：
+#
+#   android-build  —— universal + arm64-v8a + x86_64 三个 APK
+#   windows-build  —— 免安装目录（Release/**）
+#   macos-build    —— pica_comic.app
+#   ios-build      —— Runner.app + Payload.ipa（未签名，需自行签）
+#   linux-build    —— bundle 目录
+#
+# 触发方式：push 到 master，或在 Actions 页面手动 Run workflow。
+# 手动触发可以指定分支，所以特性分支也能编，不必等合并。
+on:
+  push:
+    branches: [master]
+  workflow_dispatch: {}
+concurrency:
+  group: build-all-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: android
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+          - os: macos-latest
+            platform: ios
+          - os: ubuntu-latest
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space (ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/powershell \
+            /usr/local/share/swift /usr/local/lib/node_modules \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/system-images \
+            /usr/local/lib/android/sdk/extras \
+            /usr/local/lib/android/sdk/cmdline-tools
+          df -h / | tail -1
+
+      - name: Install Linux build deps
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev pkg-config
+
+      # Flutter 3.47.9 默认带的是 JDK 25，仓库 Gradle 8.14.3 读不了
+      # class file 69，android 会死在
+      # "BUG! exception in phase 'semantic analysis' ... Unsupported class file major version 69"。
+      - uses: actions/setup-java@v4
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          # 不要用 channel: stable。2026-12-05 实测 stable 已到 3.50.2，
+          # 它要求 Gradle ≥ 9.3.1，而本仓库 gradle-wrapper 是 8.14.3，
+          # android 那个 job 会直接死在
+          # "Your project's Gradle version (8.14.3) is lower than ... 9.3.1"。
+          # 3.47.9 是本项目实际验证过的版本。升 Gradle 是另一件事。
+          flutter-version: '3.47.9'
+          channel: stable
+
+      - name: Enable desktop platforms
+        if: contains(fromJSON('["windows","macos","linux"]'), matrix.platform)
+        run: flutter config --enable-${{ matrix.platform }}-desktop
+
+      # 关掉 Swift Package Manager，走 CocoaPods。
+      #
+      # flutter_onnxruntime 的 SPM 包有一个 binaryTarget 指向
+      # https://download.onnxruntime.ai/pod-archive-onnxruntime-extensions-c-0.13.0.zip，
+      # 而那个域名现在返回的是 *.azureedge.net 的证书，主机名不匹配，TLS 校验必然失败：
+      #   "The certificate for this server is invalid ... pretending to be download.onnxruntime.ai"
+      # 这是微软那边的 CDN 绑定问题，跟本仓库无关，重试也不会好。
+      # 该插件的 podspec 走 `s.dependency 'onnxruntime-objc', '1.28.0'`，
+      # 从 CocoaPods CDN 取，能正常下载。
+      - name: Disable Swift Package Manager (ios/macos)
+        if: contains(fromJSON('["ios","macos"]'), matrix.platform)
+        run: flutter config --no-enable-swift-package-manager
+
+      # 抬高最低系统版本，只在 CI 的工作区里改，不动仓库里的工程文件。
+      #
+      # flutter_onnxruntime 的 podspec 要求 iOS 16.0 / macOS 14.0，
+      # 而工程现在写的是 iOS 12.0（Podfile 13.0）/ macOS 12.4：
+      #   "Specs ... required a higher minimum deployment target"
+      #   "The plugin flutter_onnxruntime requires a higher minimum macOS deployment version"
+      # 真正提高最低系统版本是产品决定，所以这里只做构建期绕过。
+      - name: Raise deployment target (ios/macos)
+        if: contains(fromJSON('["ios","macos"]'), matrix.platform)
+        run: |
+          sed -i '' -e "s/^platform :ios,.*/platform :ios, '16.0'/" ios/Podfile
+          sed -i '' -e "s/^platform :osx,.*/platform :osx, '14.0'/" macos/Podfile
+          sed -i '' -e 's/IPHONEOS_DEPLOYMENT_TARGET = 12.0;/IPHONEOS_DEPLOYMENT_TARGET = 16.0;/g' \
+            ios/Runner.xcodeproj/project.pbxproj
+          sed -i '' -e 's/MACOSX_DEPLOYMENT_TARGET = 12.4;/MACOSX_DEPLOYMENT_TARGET = 14.0;/g' \
+            macos/Runner.xcodeproj/project.pbxproj
+          grep -n '^platform' ios/Podfile macos/Podfile
+          grep -c 'IPHONEOS_DEPLOYMENT_TARGET = 16.0' ios/Runner.xcodeproj/project.pbxproj
+          grep -c 'MACOSX_DEPLOYMENT_TARGET = 14.0' macos/Runner.xcodeproj/project.pbxproj
+
+      - name: Prepare Android signing
+        if: matrix.platform == 'android'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/release.keystore
+            if ! keytool -list -keystore /tmp/release.keystore \
+                 -storepass "$ANDROID_KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+              echo "::error::release keystore failed to load - check ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD"
+              exit 1
+            fi
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=/tmp/release.keystore\n' \
+              "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_PASSWORD" "$ANDROID_KEY_ALIAS" \
+              > android/key.properties
+            chmod 600 /tmp/release.keystore android/key.properties
+            echo "signing with release keystore from Secrets"
+          else
+            keytool -genkeypair -v -keystore /tmp/debug.keystore -alias debug \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+            printf 'storePassword=android\nkeyPassword=android\nkeyAlias=debug\nstoreFile=/tmp/debug.keystore\n' > android/key.properties
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set - falling back to a throwaway debug keystore"
+          fi
+
+      - name: Pub get
+        run: flutter pub get
+
+      - name: Patch inappwebview for new MSVC (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          PLUGIN_DIR=$(find windows/flutter/ephemeral/.plugin_symlinks -maxdepth 1 -name 'flutter_inappwebview_windows' 2>/dev/null | head -1)
+          [ -z "$PLUGIN_DIR" ] && PLUGIN_DIR=$(find "$USERPROFILE/AppData/Local/Pub/Cache" -path '*flutter_inappwebview_windows' -maxdepth 3 -type d 2>/dev/null | head -1)
+          echo "Plugin dir: $PLUGIN_DIR"
+          [ -z "$PLUGIN_DIR" ] && { echo "ERROR: Plugin dir not found!"; exit 1; }
+
+          CMAKE_F="$PLUGIN_DIR/windows/CMakeLists.txt"
+          if [ -f "$CMAKE_F" ]; then
+            echo "Patching CMakeLists.txt"
+            sed -i \
+              -e 's|WIL_VERSION "1.0.231216.1"|WIL_VERSION "1.0.260126.7"|' \
+              -e 's|WEBVIEW_VERSION "1.0.2849.39"|WEBVIEW_VERSION "1.0.4191.47"|' \
+              -e 's|CPP_WINRT_VERSION "2.0.240405.15"|CPP_WINRT_VERSION "3.0.260818.1"|' \
+              -e 's|cxx_std_17|cxx_std_20|g' \
+              "$CMAKE_F"
+            find "/c/Program Files/Microsoft Visual Studio" -type f -path "*/experimental/coroutine" 2>/dev/null | while read -r MSVC_CORO_HDR; do
+              echo "Patching MSVC header (STL1011 suppression): $MSVC_CORO_HDR"
+              sed -i '1a #define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS' "$MSVC_CORO_HDR"
+            done
+            for GLOB_HDR in "/c/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/MSVC/"*/include/experimental/coroutine; do
+              if [ -f "$GLOB_HDR" ]; then
+                echo "Patching MSVC toolset header (glob, STL1011): $GLOB_HDR"
+                sed -i '1a #define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS' "$GLOB_HDR"
+              fi
+            done
+            sed -i '/cmake_minimum_required/a add_definitions(-D_ALLOW_DEPRECATED_EXPERIMENTAL_DEFINITIONS -D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)' "$CMAKE_F"
+          fi
+
+          TYPES_DIR="$PLUGIN_DIR/windows/types"
+          for HFILE in "$TYPES_DIR"/*.h; do
+            [ -f "$HFILE" ] && sed -i -E 's/([A-Z][a-zA-Z0-9_]+::(operator[!=]=))/\2/g' "$HFILE"
+          done
+          [ -f "$TYPES_DIR/web_resource_response.h" ] && \
+            sed -i 's/WebResourceResponse::toWebView2Response/toWebView2Response/g' "$TYPES_DIR/web_resource_response.h"
+          PU_H="$PLUGIN_DIR/windows/platform_util.h"
+          [ -f "$PU_H" ] && \
+            sed -i -E 's/PlatformUtil::(HandleWindowProc|_EmitEvent)/\1/g' "$PU_H"
+          PL_H="$PLUGIN_DIR/windows/flutter_inappwebview_windows_plugin.h"
+          [ -f "$PL_H" ] && \
+            sed -i 's/FlutterInappwebviewWindowsPlugin::HandleWindowProc/HandleWindowProc/g' "$PL_H"
+          echo "Patched C4596 in all affected headers"
+
+          UTIL_H="$PLUGIN_DIR/windows/utils/util.h"
+          if [ -f "$UTIL_H" ]; then
+            { echo "template<typename T>"; echo "constexpr bool always_false_v = false;"; cat "$UTIL_H"; } > "$UTIL_H.tmp" && mv "$UTIL_H.tmp" "$UTIL_H"
+            echo "Patched always_false_v"
+          fi
+          STR_H="$PLUGIN_DIR/windows/utils/string.h"
+          if [ -f "$STR_H" ]; then
+            sed -i '/void to_uppercase/{s/const std::basic_string<T>& s/std::basic_string<T>\& s/;}' "$STR_H"
+            sed -i '/^\s*return s2;$/d' "$STR_H"
+            echo "Patched to_uppercase in string.h"
+            sed -i 's/\[delim\](auto& a, auto& b)/[delim](const std::basic_string<T>\& a, const std::basic_string<T>\& b)/g' "$STR_H"
+            echo "Patched join() lambda in string.h"
+          fi
+
+      - name: Build android
+        if: matrix.platform == 'android'
+        run: |
+          # android/app/build.gradle declares an abi split with
+          # include 'arm64-v8a', 'x86_64' and universalApk true, so a single
+          # assembleRelease already emits the universal APK plus one per
+          # included ABI. Do NOT pass --split-per-abi: flutter would then
+          # expect an armeabi-v7a APK that this project intentionally does
+          # not build, and abort with a misleading
+          # "Gradle build failed to produce an .apk file".
+          flutter build apk --release
+          ls -lh build/app/outputs/flutter-apk/*.apk
+
+      - name: Build windows
+        if: matrix.platform == 'windows'
+        run: flutter build windows --release
+
+      - name: Build macos
+        if: matrix.platform == 'macos'
+        run: flutter build macos --release
+
+      - name: Build ios
+        if: matrix.platform == 'ios'
+        run: |
+          flutter build ios --release --no-codesign
+          mkdir -p build/ios/Payload
+          cp -r build/ios/iphoneos/Runner.app build/ios/Payload/
+          (cd build/ios && zip -r Payload.ipa Payload && rm -rf Payload)
+
+      - name: Build linux
+        if: matrix.platform == 'linux'
+        run: flutter build linux --release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.platform }}-build
+          path: |
+            build/app/outputs/flutter-apk/*.apk
+            build/windows/x64/runner/Release/**
+            build/macos/Build/Products/Release/*.app/**
+            build/ios/iphoneos/Runner.app/**
+            build/ios/Payload.ipa
+            build/linux/x64/release/bundle/**
+          if-no-files-found: warn
