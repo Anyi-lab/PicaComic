@@ -12,7 +12,7 @@ name: Build All Clients
 # 手动触发可以指定分支，所以特性分支也能编，不必等合并。
 on:
   push:
-    branches: [master, 'ci/**']
+    branches: [master]
   workflow_dispatch: {}
 concurrency:
   group: build-all-${{ github.ref }}
