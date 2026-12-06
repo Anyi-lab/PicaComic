@@ -70,7 +70,20 @@ bool lastSyncErrorWasRateLimit = false;
 ///
 /// 留几份而不是只留 1 份的理由：预合并失败、备份被写坏、误点上传时，
 /// 服务器上还能找到上一版可回滚的快照。只留 1 份等于没有退路。
-const int _keepBackups = 3;
+///
+/// **这里从 3 改成 10**：master 原来的清理逻辑是「只删同一天里多出来的」，
+/// 跨天的备份会一直累积；改成固定份数之后，用户以前攒下的旧备份会在
+/// 几次上传内被删光 —— 真出事的时候反而没有可回滚的点了（实测就遇到了：
+/// 出事之后想找一份好的旧备份，发现服务器上只剩最近三份）。
+/// 备份本身不大，多留几份的成本远低于丢数据的成本。
+const int _keepBackups = 10;
+
+/// 服务器上备份总数的硬上限。
+///
+/// 只保留「最近 N 份」是不够的：每次点收藏都会触发一次上传、生成一个新文件，
+/// 十几次操作就能把几天前的好备份全部挤掉。所以更早的备份按「每天留最新一份」
+/// 的方式保留，再给一个总上限兜底。备份本身只有几 MB，留几十份的成本可以忽略。
+const int _maxBackups = 60;
 
 /// 从远端路径里取出版本号，用于排序；取不到时按 0 处理。
 int _backupVersion(String path) {
@@ -271,12 +284,27 @@ class Webdav {
         LogManager.addLog(LogLevel.warning, "Sync",
             "Pre-upload merge unavailable, keeping ${stale.length} old backup(s).");
         stale.clear();
-      } else if (stale.length >= _keepBackups) {
-        // 按版本从新到旧排序，保留最近的几份，其余删除。
-        stale.sort((a, b) => _backupVersion(b).compareTo(_backupVersion(a)));
-        stale = stale.sublist(_keepBackups - 1);
       } else {
-        stale.clear();
+        // 保留策略：最新的 [_keepBackups] 份全留；更早的「每天只留最新一份」；
+        // 总数不超过 [_maxBackups]。
+        //
+        // 为什么不是简单地「只留最近 N 份」：收藏一变就上传一次，十几次操作
+        // 就会把几天前的备份全部挤掉 —— 真出事时反而找不到可回滚的点。
+        stale.sort((a, b) => _backupVersion(b).compareTo(_backupVersion(a)));
+        final toDelete = <String>[];
+        final seenDays = <int>{};
+        var kept = 1; // 本次刚写入的那一份
+        for (var i = 0; i < stale.length; i++) {
+          final version = _backupVersion(stale[i]);
+          final firstOfDay = seenDays.add(version ~/ 86400);
+          final inRecentWindow = i < _keepBackups - 1;
+          if (kept < _maxBackups && (inRecentWindow || firstOfDay)) {
+            kept++;
+            continue;
+          }
+          toDelete.add(stale[i]);
+        }
+        stale = toDelete;
       }
       // 先写入新版本，成功之后再清理旧文件。
       // 顺序很重要：若先删旧再写新，一旦写入失败（网络中断/配额满）就会
