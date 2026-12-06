@@ -46,6 +46,9 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
 
   late String readFilterSelect;
 
+  /// 收藏列表排序方式，见 [sortModeList]。0 = 手动（display_order）。
+  int sortMode = 0;
+
   /// 分页相关
   int currentPage = 1;
   int pageSize = 20;
@@ -229,10 +232,15 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
 
   @override
   void initState() {
-    readFilterSelect = (appdata.implicitData.length > 1 &&
-            readFilterList.contains(appdata.implicitData[1]))
-        ? appdata.implicitData[1]
-        : readFilterList[0];
+    // 存在 implicitData[16]。原来误用了 [1]，而 [1] 是阅读器的「双页模式首页
+    // 单页」开关 —— 两边互相覆盖：筛收藏会把双页设置写坏，切双页会把筛选
+    // 变成非法值。这里只认合法的筛选值，其它一律回落到「全部」。
+    readFilterSelect =
+        (appdata.implicitData.length > 16 &&
+                readFilterList.contains(appdata.implicitData[16]))
+            ? appdata.implicitData[16]
+            : readFilterList[0];
+    sortMode = LocalFavoritesManager().favoriteSortMode;
     if (!isAllFolder) {
       var syncs = LocalFavoritesManager().folderSync;
       var sync = syncs.firstWhereOrNull((s) => s.folderName == widget.folder);
@@ -482,9 +490,11 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
                       builder: (context) {
                         return _LocalFavoritesFilterDialog(
                           initReadFilterSelect: readFilterSelect,
-                          updateConfig: (readFilter) {
+                          initSortMode: sortMode,
+                          updateConfig: (readFilter, newSortMode) {
                             setState(() {
                               readFilterSelect = readFilter;
+                              sortMode = newSortMode;
                             });
                             updateComics();
                           },
@@ -1208,11 +1218,13 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
 class _LocalFavoritesFilterDialog extends StatefulWidget {
   const _LocalFavoritesFilterDialog({
     required this.initReadFilterSelect,
+    required this.initSortMode,
     required this.updateConfig,
   });
 
   final String initReadFilterSelect;
-  final Function(String) updateConfig;
+  final int initSortMode;
+  final void Function(String readFilter, int sortMode) updateConfig;
 
   @override
   State<_LocalFavoritesFilterDialog> createState() =>
@@ -1221,11 +1233,19 @@ class _LocalFavoritesFilterDialog extends StatefulWidget {
 
 const readFilterList = ['全部', '未完成', '已完成'];
 
+/// 收藏列表的排序方式。索引即存进 implicitData[18] 的值。
+const sortModeList = ['手动排序', '收藏时间（新→旧）', '收藏时间（旧→新）'];
+
 class _LocalFavoritesFilterDialogState
     extends State<_LocalFavoritesFilterDialog> {
   late String readFilter = readFilterList.contains(widget.initReadFilterSelect)
       ? widget.initReadFilterSelect
       : readFilterList[0];
+
+  late int sortMode =
+      (widget.initSortMode >= 0 && widget.initSortMode < sortModeList.length)
+          ? widget.initSortMode
+          : 0;
 
   List<String> optionTypes = ['筛选'];
 
@@ -1260,7 +1280,26 @@ class _LocalFavoritesFilterDialogState
                         });
                       },
                     ),
-                  )
+                  ),
+                  ListTile(
+                    title: Text("排序方式".tl),
+                    subtitle: sortMode == 0
+                        ? Text(
+                            "长按漫画可拖动调整顺序",
+                            style: Theme.of(context).textTheme.bodySmall,
+                          )
+                        : null,
+                    trailing: Select(
+                      current: sortModeList[sortMode].tl,
+                      values: sortModeList.map((e) => e.tl).toList(),
+                      minWidth: 96,
+                      onTap: (index) {
+                        setState(() {
+                          sortMode = index;
+                        });
+                      },
+                    ),
+                  ),
                 ],
               )
             ]),
@@ -1270,9 +1309,12 @@ class _LocalFavoritesFilterDialogState
       actions: [
         FilledButton(
           onPressed: () {
-            appdata.implicitData[1] = readFilter;
+            // [16] 已读筛选，[18] 排序方式。两者都挪到了独立索引 ——
+            // 原来 [1] 和阅读器的「双页模式首页单页」共用，会互相覆盖。
+            appdata.implicitData[16] = readFilter;
+            appdata.implicitData[18] = sortMode.toString();
             appdata.writeImplicitData();
-            widget.updateConfig(readFilter);
+            widget.updateConfig(readFilter, sortMode);
             Navigator.of(context).pop();
           },
           child: Text("确认".tl),
@@ -1306,11 +1348,12 @@ class _SelectUpdatePageNumState extends State<_SelectUpdatePageNum> {
 
   @override
   void initState() {
-    if (appdata.implicitData.length > 15) {
-      updatePageNum = int.parse(appdata.implicitData[15]);
-    } else {
-      updatePageNum = 9999999;
-    }
+    // 存 implicitData[17]。原来误用 [15]，而 [15] 是 WebDAV 自动同步开关 ——
+    // 开自动同步会把页数写成 1，设页数会把开关写坏，两边互相踩。
+    final raw =
+        appdata.implicitData.length > 17 ? appdata.implicitData[17] : null;
+    final parsed = int.tryParse(raw ?? '');
+    updatePageNum = (parsed != null && parsed > 0) ? parsed : 9999999;
     super.initState();
   }
 
@@ -1345,8 +1388,8 @@ class _SelectUpdatePageNumState extends State<_SelectUpdatePageNum> {
                   updatePageNum = int.parse(pageNumList[index] == _allPageText
                       ? '9999999'
                       : pageNumList[index]);
-                  if (appdata.implicitData.length > 15) {
-                    appdata.implicitData[15] = updatePageNum.toString();
+                  if (appdata.implicitData.length > 17) {
+                    appdata.implicitData[17] = updatePageNum.toString();
                   } else {
                     appdata.implicitData.add(updatePageNum.toString());
                   }

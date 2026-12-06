@@ -945,9 +945,45 @@ class LocalFavoritesManager {
     return aOrder - bOrder;
   }
 
+  /// 收藏列表的排序方式，存在 implicitData[18]（设备独立偏好，不参与同步）。
+  ///
+  /// 0 = 手动（按 display_order，长按拖动决定，默认）
+  /// 1 = 收藏时间，新 → 旧
+  /// 2 = 收藏时间，旧 → 新
+  ///
+  /// 切到按时间排序只是「换个显示顺序」，display_order 原样保留，
+  /// 切回手动时用户之前拖出来的顺序还在。
+  int get favoriteSortMode {
+    if (appdata.implicitData.length <= 18) return 0;
+    final mode = int.tryParse(appdata.implicitData[18]) ?? 0;
+    return (mode >= 0 && mode <= 2) ? mode : 0;
+  }
+
+  /// 收藏时间转毫秒。`time` 是 `yyyy-MM-dd HH:mm:ss` 的字符串，
+  /// 字典序恰好等于时间序，但为了兼容可能存在的纯时间戳老数据，统一解析一次。
+  static int _parseFavoriteTime(String? raw) {
+    if (raw == null || raw.isEmpty) return 0;
+    final parsed = DateTime.tryParse(raw.replaceFirst(' ', 'T'));
+    if (parsed != null) return parsed.millisecondsSinceEpoch;
+    return int.tryParse(raw) ?? 0;
+  }
+
+  int _compareFavorite(Map<String, dynamic> a, Map<String, dynamic> b) {
+    switch (favoriteSortMode) {
+      case 1:
+        return _parseFavoriteTime(b['time'] as String?)
+            .compareTo(_parseFavoriteTime(a['time'] as String?));
+      case 2:
+        return _parseFavoriteTime(a['time'] as String?)
+            .compareTo(_parseFavoriteTime(b['time'] as String?));
+      default:
+        return _compareDisplayOrder(a, b);
+    }
+  }
+
   List<FavoriteItem> getAllComics(String folder) {
     final rows = List<Map<String, dynamic>>.of(_comics[folder] ?? [])
-      ..sort(_compareDisplayOrder);
+      ..sort(_compareFavorite);
     return rows.map(FavoriteItem.fromMap).toList();
   }
 
@@ -985,6 +1021,16 @@ class LocalFavoritesManager {
           FavoriteItemWithFolderInfo(FavoriteItem.fromMap(element), folder),
         );
       }
+    }
+    // 「全部收藏」页也要跟随排序方式。默认（手动）保持原来的
+    // 「按收藏夹顺序、夹内按 display_order」的聚合顺序不变。
+    if (favoriteSortMode != 0) {
+      final desc = favoriteSortMode == 1;
+      res.sort((a, b) {
+        final at = _parseFavoriteTime(a.comic.time);
+        final bt = _parseFavoriteTime(b.comic.time);
+        return desc ? bt.compareTo(at) : at.compareTo(bt);
+      });
     }
     return res;
   }
