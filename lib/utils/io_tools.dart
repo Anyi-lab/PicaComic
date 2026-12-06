@@ -444,24 +444,34 @@ Future<String> exportDataToFile(bool includeDownload, String outPath) async {
   try {
     var appdataString = const JsonEncoder().convert(appdata.toJson());
     var downloadPath = includeDownload ? DownloadManager().path : null;
-    var translationStorePath = "$path${pathSep}image_translation.db";
-    if (File(translationStorePath).existsSync()) {
+    // 导出前把所有主库的 WAL 落回主文件。
+    //
+    // 打包时是直接把 .db 文件塞进 zip（`encode.addFile(name, file.path)`），
+    // 而这些库都开着 WAL 模式：**已提交但尚未 checkpoint 的记录只存在于
+    // `-wal` 文件里，主文件里没有**。直接复制主文件就会漏掉它们 ——
+    // 表现是「备份比本机旧」，另一台设备合并完看不到最近的收藏/历史。
+    //
+    // 平时短连接关闭时 SQLite 会自动 checkpoint，窗口很小；但导出跑在
+    // compute 隔离区里，绕过了 DatabaseGateway 的串行队列，与主 isolate
+    // 的写入可能重叠。显式 checkpoint 一次，把窗口关掉。
+    //
+    // 失败不阻断导出：checkpoint 拿不到写锁时返回 SQLITE_BUSY，
+    // 这时主文件至少还是上一次 checkpoint 之后的状态，比导不出来强。
+    for (final name in const [
+      'local_favorite.db',
+      'history.db',
+      'cookies.db',
+      'image_translation.db',
+      'details_cache.db',
+    ]) {
+      final dbPath = "$path$pathSep$name";
+      if (!File(dbPath).existsSync()) continue;
       try {
-        await DatabaseGateway.instance.isolateOp(translationStorePath, (db) {
+        await DatabaseGateway.instance.isolateOp(dbPath, (db) {
           db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
         });
       } catch (e, s) {
-        Log.warning('Export Data', 'Failed to checkpoint translations: $e\n$s');
-      }
-    }
-    var detailsCachePath = "$path${pathSep}details_cache.db";
-    if (File(detailsCachePath).existsSync()) {
-      try {
-        await DatabaseGateway.instance.isolateOp(detailsCachePath, (db) {
-          db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
-        });
-      } catch (e, s) {
-        Log.warning('Export Data', 'Failed to checkpoint details cache: $e\n$s');
+        Log.warning('Export Data', 'Failed to checkpoint $name: $e\n$s');
       }
     }
     var res = await compute<List<String?>, String?>(
