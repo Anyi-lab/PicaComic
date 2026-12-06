@@ -12,7 +12,7 @@ name: Build All Clients
 # 手动触发可以指定分支，所以特性分支也能编，不必等合并。
 on:
   push:
-    branches: [master]
+    branches: [master, 'ci/**']
   workflow_dispatch: {}
 concurrency:
   group: build-all-${{ github.ref }}
@@ -57,6 +57,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev pkg-config
 
+      # Flutter 3.47.9 默认带的是 JDK 25，仓库 Gradle 8.14.3 读不了
+      # class file 69，android 会死在
+      # "BUG! exception in phase 'semantic analysis' ... Unsupported class file major version 69"。
+      - uses: actions/setup-java@v4
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - uses: subosito/flutter-action@v2
         with:
           # 不要用 channel: stable。2026-12-05 实测 stable 已到 3.50.2，
@@ -70,6 +79,19 @@ jobs:
       - name: Enable desktop platforms
         if: contains(fromJSON('["windows","macos","linux"]'), matrix.platform)
         run: flutter config --enable-${{ matrix.platform }}-desktop
+
+      # 关掉 Swift Package Manager，走 CocoaPods。
+      #
+      # flutter_onnxruntime 的 SPM 包有一个 binaryTarget 指向
+      # https://download.onnxruntime.ai/pod-archive-onnxruntime-extensions-c-0.13.0.zip，
+      # 而那个域名现在返回的是 *.azureedge.net 的证书，主机名不匹配，TLS 校验必然失败：
+      #   "The certificate for this server is invalid ... pretending to be download.onnxruntime.ai"
+      # 这是微软那边的 CDN 绑定问题，跟本仓库无关，重试也不会好。
+      # 该插件的 podspec 走 `s.dependency 'onnxruntime-objc', '1.28.0'`，
+      # 从 CocoaPods CDN 取，能正常下载。
+      - name: Disable Swift Package Manager (ios/macos)
+        if: contains(fromJSON('["ios","macos"]'), matrix.platform)
+        run: flutter config --no-enable-swift-package-manager
 
       - name: Prepare Android signing
         if: matrix.platform == 'android'
