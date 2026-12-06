@@ -720,9 +720,26 @@ class LocalFavoritesManager {
           allComics[key] = comics.toList();
         }
 
-        if (!merge) {
-          await clearAll();
-        }
+        // 这里**不再 clearAll()**。
+        //
+        // 旧逻辑是「读到旧格式 localFavorite 就先把整库清空，再按 json 重建」，
+        // 而 clearAll() 会把所有收藏夹表 DROP 掉、只留 folder_sync /
+        // folder_order / deleted_items —— 一旦这个 json 是个**空的或残缺的**
+        // 旧备份（或者本机收藏比它新），用户看到的就是「收藏全没了，
+        // 但历史还在」（历史是另一个库，不受影响）。
+        //
+        // 多设备同步之后这个分支还会被走到：importData 会把备份里的
+        // `localFavorite` 拷到数据目录，紧接着 reloadAfterMerge() 重新读一遍。
+        // 只要中途出过任何岔子，下一次启动就会命中 clearAll，收藏直接清空。
+        //
+        // 改成恒定合并：只补本机没有的条目，永不删。
+        // 需要真正清空时走「设置 → 清除所有数据」的 clearAppdata()，
+        // 那条路径本来就会显式调用 clearAll()，语义清晰。
+        LogManager.addLog(LogLevel.info, "LocalFavoritesManager.readData",
+            "found legacy localFavorite json: "
+            "${allComics.length} folder(s), "
+            "${allComics.values.fold<int>(0, (s, v) => s + v.length)} item(s); "
+            "merging instead of replacing");
 
         for (var folder in allComics.keys) {
           if (!folderNames.contains(folder)) {
@@ -1246,6 +1263,11 @@ class LocalFavoritesManager {
   }
 
   Future<void> clearAll() async {
+    // 这个函数会 DROP 掉所有收藏夹表，只在「清除所有数据」时才会被调用。
+    // 打一条日志是因为它一旦被意外触发，用户看到的就是「收藏全没了」，
+    // 事后必须能从日志里一眼看出是谁干的。
+    LogManager.addLog(LogLevel.warning, "LocalFavoritesManager",
+        "clearAll() called - dropping all favorite folders!");
     _debounceTimer?.cancel();
     _pendingTargets.clear();
     _pendingTypes.clear();
